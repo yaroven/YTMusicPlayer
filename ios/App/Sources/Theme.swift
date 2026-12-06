@@ -124,16 +124,23 @@ struct AmbientBackdrop: View {
     var body: some View {
         ZStack(alignment: .top) {
             YT.background
-            Artwork(source: art, size: 120)
-                .scaleEffect(5)
-                .blur(radius: 70)
-                .opacity(0.55)
-                .frame(maxWidth: .infinity)
-                .frame(height: height)
-                .clipped()
+            // Nothing until there is a picture: while a page loads, the
+            // placeholder tile, scaled and blurred, was a grey smudge with
+            // cut edges behind the spinner.
+            if art != ArtworkSource.none {
+                Artwork(source: art, size: 120, bare: true)
+                    .scaleEffect(5)
+                    .blur(radius: 70)
+                    .opacity(0.55)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: height)
+                    .clipped()
+                    .transition(.opacity)
+            }
             LinearGradient(colors: [.clear, YT.background], startPoint: .center, endPoint: .bottom)
                 .frame(height: height)
         }
+        .animation(.easeOut(duration: 0.3), value: art)
         .ignoresSafeArea()
         .allowsHitTesting(false)
     }

@@ -32,10 +32,15 @@ struct Artwork: View {
     let source: ArtworkSource
     var size: CGFloat
     var round = false
+    /// Only the picture: no grey tile or ♪ while there is none (the blurred
+    /// backdrops, where a placeholder became a grey smudge).
+    var bare = false
 
     var body: some View {
         ZStack {
-            Rectangle().fill(Color.white.opacity(0.08))
+            if !bare {
+                Rectangle().fill(Color.white.opacity(0.08))
+            }
             if let url {
                 AsyncImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.25))) { phase in
                     if let image = phase.image {
@@ -48,7 +53,7 @@ struct Artwork: View {
                         }
                     }
                 }
-            } else {
+            } else if !bare {
                 Image(systemName: "music.note").foregroundStyle(.secondary)
             }
         }
