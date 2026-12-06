@@ -194,7 +194,15 @@ pub struct TrackSource {
     /// Songs and their clips found so far (video id → pair, and whether the
     /// clip of a song was looked for), see [`TrackSource::audio_id`].
     pairs: Arc<std::sync::Mutex<std::collections::HashMap<String, (MediaPair, bool)>>>,
+    /// The next song's first chunk, fetched ahead ([`TrackSource::prefetch`]):
+    /// one at a time (256 KiB), by the URL it came from.
+    head: Arc<std::sync::Mutex<Option<(String, stream::Head)>>>,
+    /// Loudness gains looked up so far (video id → gain).
+    gains: Arc<std::sync::Mutex<std::collections::HashMap<String, f32>>>,
 }
+
+/// Gains kept in memory (a few bytes each).
+const GAINS_KEEP: usize = 500;
 
 /// Pairs kept in memory (a few hundred bytes each).
 const PAIRS_KEEP: usize = 500;
@@ -241,6 +249,8 @@ impl TrackSource {
             http,
             options,
             pairs: Arc::default(),
+            head: Arc::default(),
+            gains: Arc::default(),
         }
     }
 
@@ -349,14 +359,16 @@ impl TrackSource {
         if stream.hls {
             return Ok((self.hls_audio(&stream).await?, stream));
         }
-        match HttpStream::open(&self.http, &stream, Some(self.refresher(video_id))).await {
+        let head = self.take_head(&stream.url);
+        match HttpStream::open(&self.http, &stream, Some(self.refresher(video_id)), head).await {
             Ok(body) => Ok((Media::Http(body), stream)),
             Err(err) if err.is_forbidden() => {
                 tracing::info!(video_id, %err, "media URL rejected, re-resolving");
                 self.resolver.report_playback_failure(video_id);
                 let stream = self.resolver.resolve(video_id).await?;
                 let body =
-                    HttpStream::open(&self.http, &stream, Some(self.refresher(video_id))).await?;
+                    HttpStream::open(&self.http, &stream, Some(self.refresher(video_id)), None)
+                        .await?;
                 Ok((Media::Http(body), stream))
             }
             Err(err) => Err(err.into()),
@@ -395,14 +407,30 @@ impl TrackSource {
         if !self.options.normalize.load(Ordering::Relaxed) {
             return 1.0;
         }
-        match tokio::time::timeout(LOUDNESS_TIMEOUT, catalog.loudness_db(video_id)).await {
+        if let Some(gain) = self
+            .gains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(video_id)
+        {
+            return *gain;
+        }
+        let gain = match tokio::time::timeout(LOUDNESS_TIMEOUT, catalog.loudness_db(video_id)).await
+        {
             Ok(Ok(Some(db))) => gain_for(db),
+            Ok(Ok(None)) => 1.0,
             Ok(Err(err)) => {
                 tracing::debug!(%err, video_id, "loudness");
-                1.0
+                return 1.0;
             }
-            _ => 1.0,
+            Err(_) => return 1.0, // timed out: ask again next time
+        };
+        let mut gains = self.gains.lock().unwrap_or_else(|e| e.into_inner());
+        if gains.len() >= GAINS_KEEP {
+            gains.clear();
         }
+        gains.insert(video_id.to_owned(), gain);
+        gain
     }
 
     /// Which browser's cookies age-restricted videos use ("" = none).
@@ -575,15 +603,63 @@ impl TrackSource {
         self.resolver.uses_js()
     }
 
-    /// Warms the URL cache (and the song / clip pair) for the next queued
-    /// track.
-    pub fn prefetch(&self, track: &Track) {
-        let source = self.clone();
-        let track = track.clone();
-        tokio::spawn(async move {
-            let audio = source.audio_id(&track).await;
-            source.resolver.prefetch(&audio);
-        });
+    /// Gets the next queued track ready, a bit at a time: its URL and
+    /// loudness now (the song / clip pair is the caller's first step), then,
+    /// `head_after` later — when the playing song has its own buffer — its
+    /// first chunk, so it starts without a network wait. A downloaded or
+    /// HLS song needs none of it.
+    pub async fn prefetch(&self, track: &Track, head_after: Duration) {
+        if self.is_downloaded(&track.video_id) {
+            return;
+        }
+        let audio = self.audio_id(track).await;
+        let stream = match self.resolver.resolve(&audio).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::debug!(video_id = %audio, %err, "prefetch failed");
+                return;
+            }
+        };
+        self.gain(&audio).await;
+        if stream.hls || !stream.is_decodable() {
+            return;
+        }
+        tokio::time::sleep(head_after).await;
+        if self.has_head(&stream.url) {
+            return;
+        }
+        match stream::fetch_head(&self.http, &stream).await {
+            Ok(head) => {
+                tracing::debug!(video_id = %audio, "next song's first chunk fetched");
+                *self.head.lock().unwrap_or_else(|e| e.into_inner()) = Some((stream.url, head));
+            }
+            Err(err) => tracing::debug!(video_id = %audio, %err, "prefetching the first chunk"),
+        }
+    }
+
+    fn is_downloaded(&self, video_id: &str) -> bool {
+        self.options
+            .store
+            .as_ref()
+            .and_then(|s| s.download_path(video_id).ok().flatten())
+            .is_some_and(|p| p.is_file())
+    }
+
+    fn has_head(&self, url: &str) -> bool {
+        self.head
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(u, _)| u == url)
+    }
+
+    /// The prefetched first chunk of `url`, if that's what was fetched.
+    fn take_head(&self, url: &str) -> Option<stream::Head> {
+        let mut slot = self.head.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(u, _)| u == url) {
+            return slot.take().map(|(_, head)| head);
+        }
+        None
     }
 
     /// Searches YouTube without the Data API (shares the one-yt-dlp permit).
@@ -880,6 +956,23 @@ mod tests {
         );
         assert_eq!(read_all(opened).await.unwrap(), *body);
         assert_eq!(scripted.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// The next song is got ready while one plays: its URL, then its first
+    /// chunk, which the stream starts from (no second resolve, the whole
+    /// song intact).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prefetched_song_starts_from_its_first_chunk() {
+        let body = body();
+        let base = media_server(body.clone()).await;
+        let url = format!("{base}/ok");
+        let (source, scripted) = source(vec![url.clone()]);
+        source.prefetch(&track(None), Duration::ZERO).await;
+        assert!(source.has_head(&url), "first chunk fetched ahead");
+        let opened = source.open(&track(None), false).await.unwrap();
+        assert!(!source.has_head(&url), "taken by the stream");
+        assert_eq!(read_all(opened).await.unwrap(), *body);
+        assert_eq!(scripted.calls.load(Ordering::SeqCst), 1, "URL from cache");
     }
 
     #[tokio::test(flavor = "multi_thread")]

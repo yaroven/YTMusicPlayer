@@ -9,7 +9,7 @@ use super::PAGE_CACHE;
 
 use anyhow::Result;
 
-use super::{Background, Changes, Session};
+use super::{Background, Changes, Cover, Session};
 use crate::{
     api::models::Track,
     catalog::{Item, Page, SearchKind, Shelf},
@@ -206,6 +206,14 @@ impl Session {
                     clip,
                     cover,
                 });
+            }
+            Background::Upcoming { video_id, cover } => {
+                let cover = match cover {
+                    Some(url) => Cover::Album(url),
+                    None => Cover::Video,
+                };
+                // Every event sends a snapshot: the window sees it there.
+                self.upcoming = Some((video_id, cover));
             }
             Background::Lyrics { video_id, result } => {
                 if self.queue.current().is_some_and(|t| t.video_id == video_id) {

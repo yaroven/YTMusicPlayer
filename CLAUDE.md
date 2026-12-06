@@ -889,6 +889,38 @@ Domain terms are defined in `CONTEXT.md`.
   TUI's media keys) and the `ui` config key (old configs still load).
   Older TUI measurements above are kept as history.
 
+- **Software renderer: no layers, exact-size pictures** (user's report
+  2026-12-06: lag, pixelated background, jagged covers; KDE Wayland,
+  2560x1440 at scale 1). Slint 1.18's software renderer ignores
+  `image-rendering: smooth` (nearest neighbour) and pays for opacity layers
+  and big alpha gradients. Measured (`gui::tests::frame_cost`, release,
+  i7-13700, 2560x1400 now playing): 17.5 ms a frame (backdrop `opacity`
+  ~7 ms, the window-sized dark gradient ~5.4 ms) → 4.9 ms with the whole
+  background baked into one opaque image (`art::compose_backdrop`, a pixel
+  per 4x4, sized by the view's `now-size`). Art is decoded at the size it's
+  shown: rows / cards × the window's scale factor (they were 2x on a 1x
+  screen), the big cover at the edge `BigCover` reports (`cover-side`,
+  scaled up with Catmull-Rom if the source is smaller, ≤ 1280 px). Don't
+  put `opacity` or translucent full-window gradients over big areas.
+- **Lyrics / clip clock** (`gui::clock::SongClock`): a snapshot's position
+  is up to ~150 ms old; taking it as is stepped the clock back at every
+  snapshot and a just-lit lyrics line flickered back. Steps back under
+  400 ms while playing are ignored.
+- **The next song is got ready while one plays** (user's request
+  2026-12-06; `Session::prefetch_next`, one task, aborted when the next
+  song changes, a step at a time): its song / clip pair (→ `upcoming` in
+  the `SessionView`; the window's core loop downloads its big cover's JPEG
+  into `art::Ahead` at the last big cover's edge, decoded only when it
+  plays), its lyrics into `lyrics::Cache`, its URL and loudness (gains now
+  cached, `TrackSource::gains`; before, every open asked the IOS player
+  again, up to 3 s), and 15 s later (`HEAD_AFTER`) its first 256 KiB chunk
+  (`stream::Head`, one kept, taken by `HttpStream::open` when the URL
+  matches). Downloaded / HLS songs skip the audio part. Extra memory at
+  most ~0.5 MB (one chunk + one JPEG). The gapless preload 20 s before the
+  end is unchanged.
+- **HTTP 401 on a signed InnerTube call = expired sign-in** (likes got
+  401 with stale cookies, 2026-12-03; reads get `logged_in` 0 instead).
+
 ## Open TODOs
 
 - Android: try on a real phone (Google sign-in in the WebView — Google may

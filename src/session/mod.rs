@@ -66,6 +66,9 @@ const MEMORY_STEP: u64 = 2 << 20;
 /// The next track is opened this long before the current one ends (plus
 /// the crossfade), so it starts without a gap.
 const PRELOAD_LEAD: Duration = Duration::from_secs(20);
+/// How long the playing song runs before the next one's first chunk is
+/// fetched (it has its own read-ahead by then).
+const HEAD_AFTER: Duration = Duration::from_secs(15);
 /// Pages kept for opening again at once.
 const PAGE_CACHE: usize = 12;
 /// A track that stops this long before its end ran dry (or failed).
@@ -210,6 +213,9 @@ pub struct SessionView {
     pub video: Option<Clip>,
     /// The playing song's album art, once known.
     pub cover: Cover,
+    /// The next song and its album art, once known (the window fetches the
+    /// cover ahead).
+    pub upcoming: Option<(Arc<str>, Cover)>,
 }
 
 /// A song's clip (its video id) and how many seconds it runs ahead of the
@@ -379,6 +385,11 @@ enum Background {
         video_id: Arc<str>,
         pair: Option<crate::catalog::MediaPair>,
     },
+    /// The next song's album art is known (its pair came in).
+    Upcoming {
+        video_id: Arc<str>,
+        cover: Option<Arc<str>>,
+    },
     SignedIn {
         generation: u64,
         result: Result<()>,
@@ -433,6 +444,11 @@ pub struct Session {
     want_lyrics: bool,
     /// The playing song's `next` lookup: its clip and its album art.
     video_pair: Option<Pair>,
+    /// The next song being got ready ([`Session::prefetch_next`]) and that
+    /// work, aborted when another song becomes the next one.
+    next_prep: Option<(Arc<str>, tokio::task::AbortHandle)>,
+    /// The next song's album art, once its pair is known.
+    upcoming: Option<(Arc<str>, Cover)>,
     /// Related shelves of the playing track (when asked for).
     pub related: Option<(Arc<str>, Arc<[Shelf]>)>,
     want_related: bool,
@@ -603,6 +619,8 @@ impl Session {
             suggesting: String::new(),
             lyrics: None,
             video_pair: None,
+            next_prep: None,
+            upcoming: None,
             want_lyrics: false,
             related: None,
             want_related: false,
@@ -691,6 +709,10 @@ impl Session {
             offline: self.offline,
             video: self.clip(),
             cover: self.cover(),
+            upcoming: self
+                .upcoming
+                .clone()
+                .filter(|(id, _)| self.queue.peek_next().is_some_and(|t| t.video_id == *id)),
         }
     }
 
@@ -953,7 +975,8 @@ impl Session {
             | Background::Suggestions { .. }
             | Background::Related { .. }
             | Background::Lyrics { .. }
-            | Background::VideoPair { .. } => self.discover_event(event, &mut changes),
+            | Background::VideoPair { .. }
+            | Background::Upcoming { .. } => self.discover_event(event, &mut changes),
             Background::CastDevices(_) | Background::CastConnected { .. } => {
                 self.cast_event(event, &mut changes)
             }
@@ -1576,10 +1599,52 @@ impl Session {
         });
     }
 
-    fn prefetch_next(&self) {
-        if let Some(next) = self.queue.peek_next() {
-            self.deps.source.prefetch(next);
+    /// Gets the next song ready while this one plays, a step at a time so
+    /// the playing song's own requests go first: its song / clip pair (the
+    /// window then fetches its album art), its lyrics into the lyrics cache,
+    /// its URL and loudness, and after [`HEAD_AFTER`] its first chunk.
+    fn prefetch_next(&mut self) {
+        let Some(next) = self.queue.peek_next().cloned() else {
+            return;
+        };
+        if self
+            .next_prep
+            .as_ref()
+            .is_some_and(|(id, _)| *id == next.video_id)
+        {
+            return;
         }
+        if let Some((_, old)) = self.next_prep.take() {
+            old.abort();
+        }
+        let (source, tx, http, catalog, cache) = (
+            self.deps.source.clone(),
+            self.tx.clone(),
+            self.deps.http.clone(),
+            self.deps.catalog.clone(),
+            self.deps.lyrics_cache.clone(),
+        );
+        let downloaded = self.downloaded_ids();
+        let id = next.video_id.clone();
+        let task = tokio::spawn(async move {
+            let pair = source.media_pair(&next).await;
+            let _ = tx.send(Background::Upcoming {
+                video_id: next.video_id.clone(),
+                cover: pair.and_then(|p| p.cover),
+            });
+            if cache.is_enabled() && !cache.contains(&next.video_id) {
+                let duration = next.duration_secs.map(|s| Duration::from_secs(s.into()));
+                match crate::lyrics::find(&http, &catalog, &next, duration).await {
+                    Ok(Some(found)) => {
+                        cache.put(&next.video_id, &found, |id| downloaded.contains(id));
+                    }
+                    Ok(None) => {}
+                    Err(err) => tracing::debug!(%err, "prefetching lyrics"),
+                }
+            }
+            source.prefetch(&next, HEAD_AFTER).await;
+        });
+        self.next_prep = Some((id, task.abort_handle()));
     }
 
     /// Shows the error and skips ahead, unless several tracks failed in a row.

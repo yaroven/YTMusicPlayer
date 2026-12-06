@@ -798,7 +798,12 @@ slint::slint! {
         in property <float> hue;
         in property <bool> playing;
         callback clicked();
+        // The cover's edge, so the picture is decoded at exactly that size
+        // (the software renderer scales images by nearest neighbour).
+        callback side-changed(length);
         property <length> side: min(self.width, self.height);
+        changed side => { root.side-changed(self.side); }
+        init => { root.side-changed(self.side); }
         Rectangle {
             width: root.side;
             height: root.side;
@@ -1441,6 +1446,9 @@ slint::slint! {
         }
         // Where the video goes (window coordinates).
         callback video-rect(length, length, length, length);
+        // The big cover's edge, and the now-playing view's size (logical).
+        callback cover-side(length);
+        callback now-size(length, length);
         // The video was switched off (closing the full-screen view).
         callback video-off();
         in property <string> memory-text;
@@ -2027,23 +2035,29 @@ slint::slint! {
                     // --- full-screen now playing ---
                     if root.expanded: Rectangle {
                         background: @linear-gradient(180deg, root.now-tint.mix(Yt.bg, 0.55) 0%, Yt.bg 85%);
-                        // The cover, blurred, behind everything (dimmed for the text).
-                        if root.now-has-art: Image {
+                        // Its size, for the backdrop baked to fit it.
+                        changed width => { root.now-size(self.width, self.height); }
+                        changed height => { root.now-size(self.width, self.height); }
+                        // The cover, blurred and dimmed, behind everything: one
+                        // opaque picture with the gradients baked in (Rust's
+                        // `art::compose_backdrop`). Layered here — an opacity
+                        // layer and a window-sized alpha gradient — it cost the
+                        // software renderer 17.5 ms a frame at 2560x1400.
+                        if root.now-has-art && root.now-backdrop.width > 0: Image {
                             width: parent.width;
                             height: parent.height;
                             source: root.now-backdrop;
-                            image-fit: cover;
-                            image-rendering: smooth;
-                            opacity: 0.55;
-                        }
-                        if root.now-has-art: Rectangle {
-                            background: @linear-gradient(180deg, #00000059 0%, #000000b3 100%);
+                            image-fit: fill;
                         }
                         // Slides up from the player bar.
                         property <length> slide: 48px;
                         opacity: 0;
                         y: self.slide;
-                        init => { self.opacity = 1; self.slide = 0; }
+                        init => {
+                            self.opacity = 1;
+                            self.slide = 0;
+                            root.now-size(self.width, self.height);
+                        }
                         animate opacity { duration: 200ms; easing: ease-out; }
                         animate slide { duration: 260ms; easing: ease-out; }
                         if root.wide-now: HorizontalLayout {
@@ -2072,6 +2086,7 @@ slint::slint! {
                                     hue: root.now-hue;
                                     playing: root.playing;
                                     clicked => { root.toggle-pause(); keys.focus(); }
+                                    side-changed(s) => { root.cover-side(s); }
                                 }
                                 if root.video-on: Rectangle {
                                     vertical-stretch: 1;
@@ -2136,6 +2151,7 @@ slint::slint! {
                                 hue: root.now-hue;
                                 playing: root.playing;
                                 clicked => { root.toggle-pause(); keys.focus(); }
+                                side-changed(s) => { root.cover-side(s); }
                             }
                             if root.video-on && !root.video-full: VideoArea {
                                 height: min(root.win-width - 32px, root.win-height * 0.36) * 9 / 16;

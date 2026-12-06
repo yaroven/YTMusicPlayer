@@ -6,6 +6,8 @@
 //! for music tracks. Pixels are scaled down to what the UI shows, so memory
 //! stays at a few KB per row.
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::{Context, Result, bail};
 use image::{RgbaImage, imageops::FilterType};
 use slint::{Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
@@ -23,11 +25,13 @@ pub enum ArtSize {
     Round,
 }
 
-/// The big cover's edge is chosen by the window ([`large_edge`]): never
-/// below what `maxresdefault` holds, never more than a 1024 px square
-/// (4 MB decoded, the one large image that lives).
+/// The big cover is decoded at the edge it is shown at (the window reports
+/// it), at most a 1280 px square (6.5 MB decoded, the one large image that
+/// lives). Before the window knows, [`large_edge`] guesses from its size.
 pub const LARGE_MIN: u32 = 640;
-pub const LARGE_MAX: u32 = 1024;
+pub const LARGE_MAX: u32 = 1280;
+/// Smallest edge the big cover is decoded at (a tiny window).
+pub const LARGE_FLOOR: u32 = 128;
 
 /// Pixels the now-playing cover needs on a window of `width` x `height`
 /// physical pixels: it fills about 45 % of the width side by side with the
@@ -40,13 +44,19 @@ pub fn large_edge(width: u32, height: u32) -> u32 {
 }
 
 impl ArtSize {
-    /// Output edge in pixels (2x for HiDPI screens).
-    pub fn pixels(self) -> u32 {
-        match self {
-            Self::Thumb => 96,
-            Self::Large => LARGE_MIN,
-            Self::Card | Self::Round => 160,
-        }
+    /// Output edge in pixels on a screen with `scale` physical pixels per
+    /// logical one: the size it is shown at. The software renderer scales
+    /// images by nearest neighbour (`image-rendering: smooth` is ignored,
+    /// Slint 1.18), so a 2x picture on a 1x screen lost every other pixel —
+    /// jagged covers (user's report, 2026-12-03, KDE at scale 1).
+    pub fn pixels(self, scale: f32) -> u32 {
+        let logical = match self {
+            Self::Thumb => 48.0,
+            Self::Large => return LARGE_MIN,
+            // Shelf cards (150 px); list rows and headers show them smaller.
+            Self::Card | Self::Round => 150.0,
+        };
+        (logical * scale.clamp(1.0, 4.0)).round() as u32
     }
 
     fn sources(self) -> &'static [&'static str] {
@@ -123,23 +133,18 @@ pub struct Art {
     pub pixels: Pixels,
     /// Average colour, for the now-playing background.
     pub tint: (u8, u8, u8),
-    /// Large covers: a small blurred copy that, stretched over the now-playing
-    /// view, looks like a blurred cover (no blur filter in the renderer).
-    pub backdrop: Option<SharedPixelBuffer<Rgb8Pixel>>,
+    /// Large covers: a small blurred copy (32 px), made into the now-playing
+    /// background by [`compose_backdrop`] (no blur filter in the renderer).
+    pub backdrop: Option<image::RgbImage>,
 }
 
-/// Art for `key`: a video id, or for [`ArtSize::Card`] the image URL;
-/// `edge` px square. A large cover comes from the song's album art
-/// (`cover`, square and sharp at any size) when the catalog has one, else
-/// from the clip's frames.
-pub async fn fetch(
-    http: &reqwest::Client,
-    key: &str,
-    size: ArtSize,
-    edge: u32,
-    cover: Option<&str>,
-) -> Result<Art> {
-    let urls: Vec<String> = match size {
+/// The next song's big cover, downloaded ahead ([`fetch_ahead`]): the URL
+/// it came from and its bytes (~100–250 KB, decoded only once it plays).
+pub type Ahead = Arc<Mutex<Option<(String, Vec<u8>)>>>;
+
+/// Where `size` art for `key` can come from, best first.
+fn urls(key: &str, size: ArtSize, edge: u32, cover: Option<&str>) -> Vec<String> {
+    match size {
         ArtSize::Card | ArtSize::Round => vec![card_url(key, edge)],
         _ => cover
             .map(|url| card_url(url, edge))
@@ -150,36 +155,82 @@ pub async fn fetch(
                     .map(|name| format!("https://i.ytimg.com/vi/{key}/{name}.jpg")),
             )
             .collect(),
-    };
+    }
+}
+
+/// Art for `key`: a video id, or for [`ArtSize::Card`] the image URL;
+/// `edge` px square. A large cover comes from the song's album art
+/// (`cover`, square and sharp at any size) when the catalog has one, else
+/// from the clip's frames; from `ahead` when it was downloaded already.
+pub async fn fetch(
+    http: &reqwest::Client,
+    key: &str,
+    size: ArtSize,
+    edge: u32,
+    cover: Option<&str>,
+    ahead: &Ahead,
+) -> Result<Art> {
     let mut last_err = None;
-    for url in urls {
-        match http
-            .get(&url)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-        {
-            Ok(response) => {
-                let bytes = response.bytes().await?;
-                return tokio::task::spawn_blocking(move || {
-                    // Only round artist pictures and the large cover need
-                    // the alpha byte (circle / rounded corners).
-                    let alpha = matches!(size, ArtSize::Round | ArtSize::Large);
-                    let mut art = decode_square(&bytes, edge, alpha)?;
-                    if size == ArtSize::Round {
-                        cut_circle(&mut art);
-                    }
-                    Ok(art)
-                })
-                .await?;
+    for url in urls(key, size, edge, cover) {
+        let kept = {
+            let mut slot = ahead.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some((u, bytes)) if u == url => Some(bytes),
+                other => {
+                    *slot = other;
+                    None
+                }
             }
-            Err(err) => last_err = Some(err),
-        }
+        };
+        let bytes = match kept {
+            Some(bytes) => bytes,
+            None => match download(http, &url).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            },
+        };
+        return tokio::task::spawn_blocking(move || {
+            // Only round artist pictures and the large cover need
+            // the alpha byte (circle / rounded corners).
+            let alpha = matches!(size, ArtSize::Round | ArtSize::Large);
+            let exact = size == ArtSize::Large;
+            let mut art = decode_square(&bytes, edge, alpha, exact)?;
+            if size == ArtSize::Round {
+                cut_circle(&mut art);
+            }
+            Ok(art)
+        })
+        .await?;
     }
     match last_err {
         Some(err) => Err(err).context("downloading thumbnail"),
         None => bail!("no thumbnail source"),
     }
+}
+
+/// Downloads the next song's big cover (as [`fetch`] would ask for it at
+/// `edge` px) into `ahead`, replacing what was there.
+pub async fn fetch_ahead(
+    http: &reqwest::Client,
+    key: &str,
+    edge: u32,
+    cover: Option<&str>,
+    ahead: &Ahead,
+) {
+    for url in urls(key, ArtSize::Large, edge, cover) {
+        if let Ok(bytes) = download(http, &url).await {
+            *ahead.lock().unwrap_or_else(|e| e.into_inner()) = Some((url, bytes));
+            return;
+        }
+    }
+}
+
+async fn download(http: &reqwest::Client, url: &str) -> reqwest::Result<Vec<u8>> {
+    let response = http.get(url).send().await?.error_for_status()?;
+    Ok(response.bytes().await?.to_vec())
 }
 
 /// Google image URLs take a size suffix (`=s576`, `=w226-h226-l90-rj`);
@@ -194,20 +245,65 @@ fn card_url(url: &str, edge: u32) -> String {
     }
 }
 
-/// The blurred backdrop: the cover shrunk to `BACKDROP_SAMPLE` px, blurred,
-/// and scaled back up to `BACKDROP` px here, so the window only stretches an
-/// already smooth picture. (A 12 px copy stretched by the renderer showed
-/// its pixels as big blocks — the user's screenshot, 2026-10-18.)
+/// The blurred backdrop: the cover shrunk to `BACKDROP_SAMPLE` px and
+/// blurred here; [`compose_backdrop`] then bakes the whole now-playing
+/// background into one opaque picture.
 const BACKDROP_SAMPLE: u32 = 32;
-const BACKDROP: u32 = 160;
 const BACKDROP_BLUR: f32 = 3.0;
+/// The composed backdrop has a pixel per 4x4 of the view's: stretched by
+/// nearest neighbour, a blurred picture's neighbours differ by less than a
+/// shade. (A 160 px square showed 16 px blocks on a 2560 px window, user's
+/// report 2026-12-03.)
+const BACKDROP_DIV: u32 = 4;
+const BACKDROP_MAX: u32 = 960;
+/// `Yt.bg` in ui.rs.
+const BG: [f32; 3] = [3.0, 3.0, 3.0];
+
+/// The now-playing background for a `width` x `height` px view, with
+/// everything the markup used to layer over it already applied: the tint
+/// gradient, the cover at 55 % and the darkening towards the bottom. The
+/// software renderer drew those layers at 17.5 ms a frame at 2560x1400
+/// (an opacity layer and a full-window alpha gradient); one opaque image
+/// costs ~1 ms (`gui::tests::frame_cost`, 2026-12-06).
+pub fn compose_backdrop(
+    sample: &image::RgbImage,
+    tint: (u8, u8, u8),
+    width: u32,
+    height: u32,
+) -> SharedPixelBuffer<Rgb8Pixel> {
+    let w = (width / BACKDROP_DIV).clamp(1, BACKDROP_MAX);
+    let h = (height / BACKDROP_DIV).clamp(1, BACKDROP_MAX);
+    // `image-fit: cover` of the square: scale to the longer side, centre.
+    let side = w.max(h);
+    let big = image::imageops::resize(sample, side, side, FilterType::CatmullRom);
+    let (x0, y0) = ((side - w) / 2, (side - h) / 2);
+    let tint = [f32::from(tint.0), f32::from(tint.1), f32::from(tint.2)];
+    let mut out = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+    let pixels = out.make_mut_slice();
+    for y in 0..h {
+        let t = (y as f32 + 0.5) / h as f32;
+        // `@linear-gradient(180deg, tint.mix(bg, 0.55) 0%, bg 85%)`
+        let k = (t / 0.85).min(1.0);
+        let grad: [f32; 3] =
+            std::array::from_fn(|i| (tint[i] * 0.55 + BG[i] * 0.45) * (1.0 - k) + BG[i] * k);
+        // `@linear-gradient(180deg, #00000059 0%, #000000b3 100%)`
+        let keep = 1.0 - (89.0 + 90.0 * t) / 255.0;
+        for x in 0..w {
+            let p = big.get_pixel(x0 + x, y0 + y);
+            let c = |i: usize| ((f32::from(p[i]) * 0.55 + grad[i] * 0.45) * keep).round() as u8;
+            pixels[(y * w + x) as usize] = Rgb8Pixel::new(c(0), c(1), c(2));
+        }
+    }
+    out
+}
 
 /// Decodes a JPEG (or PNG), crops the centre square of its 16:9 picture area
-/// and scales it to `edge` px (never up: a small source stays small, the
-/// renderer stretches it — same look, less memory). With `alpha` the pixels
-/// keep their alpha byte (round pictures, the large cover's rounded corners);
-/// without it they are a quarter smaller in the cache.
-pub fn decode_square(jpeg: &[u8], edge: u32, alpha: bool) -> Result<Art> {
+/// and scales it to `edge` px. Only `exact` art (the big cover) is scaled
+/// up: small pictures stay small and the renderer stretches them. With
+/// `alpha` the pixels keep their alpha byte (round pictures, the large
+/// cover's rounded corners); without it they are a quarter smaller in the
+/// cache.
+pub fn decode_square(jpeg: &[u8], edge: u32, alpha: bool, exact: bool) -> Result<Art> {
     let img = image::load_from_memory(jpeg)
         .context("decoding thumbnail")?
         .to_rgba8();
@@ -219,11 +315,13 @@ pub fn decode_square(jpeg: &[u8], edge: u32, alpha: bool) -> Result<Art> {
     let y = (h - side) / 2;
     let square = image::imageops::crop_imm(&img, x, y, side, side).to_image();
     drop(img);
-    let edge = edge.min(side);
-    // Lanczos keeps the detail of a big cover being scaled down; rows are
-    // tiny and get the cheap filter.
+    let edge = if exact { edge } else { edge.min(side) };
+    // Lanczos keeps the detail of a big cover being scaled down, Catmull-Rom
+    // scales one up without blocks; rows are tiny and get the cheap filter.
     let filter = if edge >= 256 && side > edge {
         FilterType::Lanczos3
+    } else if edge > side {
+        FilterType::CatmullRom
     } else {
         FilterType::Triangle
     };
@@ -232,10 +330,8 @@ pub fn decode_square(jpeg: &[u8], edge: u32, alpha: bool) -> Result<Art> {
     let backdrop = (edge >= 256).then(|| {
         let sample =
             image::imageops::resize(&out, BACKDROP_SAMPLE, BACKDROP_SAMPLE, FilterType::Triangle);
-        let blurred = image::imageops::blur(&sample, BACKDROP_BLUR);
-        let small = image::imageops::resize(&blurred, BACKDROP, BACKDROP, FilterType::CatmullRom);
-        let rgb: Vec<u8> = small.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        SharedPixelBuffer::clone_from_slice(&rgb, BACKDROP, BACKDROP)
+        let sample = image::DynamicImage::ImageRgba8(sample).to_rgb8();
+        image::imageops::blur(&sample, BACKDROP_BLUR)
     });
     if alpha && edge >= 256 {
         round_corners(&mut out, edge / 40);
@@ -347,26 +443,25 @@ mod tests {
 
     #[test]
     fn letterboxed_thumbnail_crops_to_picture() {
-        let art = decode_square(&jpeg(480, 360), 96, false).unwrap();
+        let art = decode_square(&jpeg(480, 360), 96, false, false).unwrap();
         assert_eq!((art.pixels.width(), art.pixels.height()), (96, 96));
         // No black bars made it into the crop.
         assert!(art.tint.0 > 230, "tint {:?}", art.tint);
     }
 
-    /// The now-playing cover comes from the biggest thumbnail there is, so
-    /// it is scaled down, never up.
+    /// The now-playing cover comes from the biggest thumbnail there is.
     #[test]
     fn the_big_cover_starts_from_maxresdefault() {
         assert_eq!(ArtSize::Large.sources()[0], "maxresdefault");
-        let edge = ArtSize::Large.pixels();
-        let art = decode_square(&jpeg(1280, 720), edge, true).unwrap();
+        let edge = ArtSize::Large.pixels(1.0);
+        let art = decode_square(&jpeg(1280, 720), edge, true, true).unwrap();
         assert_eq!((art.pixels.width(), art.pixels.height()), (edge, edge));
         assert_eq!(art.pixels.bytes(), (edge * edge * 4) as usize);
-        assert!(edge <= 720, "no upscaling of the 720 px square");
     }
 
-    /// The big cover asks for as many pixels as the window needs, within
-    /// bounds, and a small source is never scaled up.
+    /// The big cover is decoded at the size it is shown (the renderer would
+    /// stretch it by nearest neighbour), scaled up if need be; other art
+    /// never is.
     #[test]
     fn the_big_cover_follows_the_window() {
         assert_eq!(large_edge(2560, 1440), 1008, "70 % of the height, in 8s");
@@ -376,13 +471,25 @@ mod tests {
             "never below maxresdefault"
         );
         assert_eq!(large_edge(5120, 2880), LARGE_MAX, "capped");
-        let art = decode_square(&jpeg(320, 180), 480, true).unwrap();
-        assert_eq!(art.pixels.width(), 180, "not upscaled");
+        let art = decode_square(&jpeg(1280, 720), 1100, true, true).unwrap();
+        assert_eq!(art.pixels.width(), 1100, "720 px square scaled up");
+        let backdrop = compose_backdrop(&art.backdrop.unwrap(), art.tint, 2560, 1310);
+        assert_eq!((backdrop.width(), backdrop.height()), (640, 327));
+        let card = decode_square(&jpeg(320, 180), 480, false, false).unwrap();
+        assert_eq!(card.pixels.width(), 180, "not upscaled");
+    }
+
+    /// Row and card art is decoded at the size it's shown on this screen.
+    #[test]
+    fn small_art_follows_the_screen_scale() {
+        assert_eq!(ArtSize::Thumb.pixels(1.0), 48);
+        assert_eq!(ArtSize::Thumb.pixels(2.0), 96);
+        assert_eq!(ArtSize::Card.pixels(1.25), 188);
     }
 
     #[test]
     fn wide_thumbnail_is_square_and_rounded_when_large() {
-        let art = decode_square(&jpeg(1280, 720), 480, true).unwrap();
+        let art = decode_square(&jpeg(1280, 720), 480, true, true).unwrap();
         assert_eq!(art.pixels.width(), 480);
         assert!(
             art.pixels.corner_alpha() < 128,
@@ -391,7 +498,7 @@ mod tests {
         assert_eq!(art.pixels.bytes(), 480 * 480 * 4, "large covers keep alpha");
 
         // Row and card art has no see-through parts: a quarter smaller.
-        let thumb = decode_square(&jpeg(640, 360), 96, false).unwrap();
+        let thumb = decode_square(&jpeg(640, 360), 96, false, false).unwrap();
         assert_eq!((thumb.pixels.width(), thumb.pixels.height()), (96, 96));
         assert_eq!(thumb.pixels.bytes(), 96 * 96 * 3);
     }

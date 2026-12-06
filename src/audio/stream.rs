@@ -92,14 +92,19 @@ pub struct HttpStream {
 
 impl HttpStream {
     /// Fetches the first chunk (so HTTP errors surface here, not mid-playback)
-    /// and starts the background downloader.
+    /// — or takes `head`, fetched ahead by [`fetch_head`] — and starts the
+    /// background downloader.
     pub async fn open(
         http: &reqwest::Client,
         stream: &AudioStream,
         refresh: Option<Refresh>,
+        head: Option<Head>,
     ) -> Result<Self, StreamError> {
         let headers = header_map(stream);
-        let (first, total) = fetch_chunk(http, &stream.url, &headers, 0, None).await?;
+        let (first, total) = match head {
+            Some(head) => (head.bytes, head.total),
+            None => fetch_chunk(http, &stream.url, &headers, 0, None).await?,
+        };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 chunks: HashMap::from([(0, first)]),
@@ -134,6 +139,19 @@ impl HttpStream {
     pub fn is_empty(&self) -> bool {
         self.shared.total == 0
     }
+}
+
+/// A stream's first chunk, fetched before the song plays (the next song in
+/// the queue), so it starts without waiting for the network.
+pub struct Head {
+    bytes: Vec<u8>,
+    total: u64,
+}
+
+/// Fetches `stream`'s first chunk (256 KiB, ~16 s of audio).
+pub async fn fetch_head(http: &reqwest::Client, stream: &AudioStream) -> Result<Head, StreamError> {
+    let (bytes, total) = fetch_chunk(http, &stream.url, &header_map(stream), 0, None).await?;
+    Ok(Head { bytes, total })
 }
 
 fn header_map(stream: &AudioStream) -> HeaderMap {

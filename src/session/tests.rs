@@ -312,6 +312,34 @@ async fn editing_the_queue_drops_the_preload() {
     );
 }
 
+/// The next song is got ready once, and the window learns its cover; a
+/// queue edit that changes the next song starts over for the new one.
+#[tokio::test]
+async fn the_next_song_is_got_ready_while_one_plays() {
+    let (mut s, _, _) = session(Resolves::Hang).await;
+    s.play(tracks("t", 3), 0);
+    s.queue_changed();
+    let first = s.next_prep.as_ref().map(|(id, _)| id.clone());
+    assert_eq!(first.as_deref(), Some(&*tracks("t", 3)[1].video_id));
+    // The playing song's own lookups come in too.
+    for _ in 0..5 {
+        if s.view().upcoming.is_some() {
+            break;
+        }
+        s.next_event().await;
+    }
+    let (id, cover) = s.view().upcoming.expect("the next song's cover");
+    assert_eq!(
+        (id, cover),
+        (tracks("t", 3)[1].video_id.clone(), Cover::Video)
+    );
+
+    s.remove_from_queue(0);
+    let now = s.next_prep.as_ref().map(|(id, _)| id.clone());
+    assert_eq!(now.as_deref(), Some(&*tracks("t", 3)[2].video_id));
+    assert!(s.view().upcoming.is_none(), "not the next song any more");
+}
+
 #[tokio::test]
 async fn sleep_at_end_of_track_stops_instead_of_advancing() {
     let (mut s, _, events) = session(Resolves::Hang).await;
@@ -536,4 +564,26 @@ async fn an_expired_sign_in_keeps_the_library() {
         status.text
     );
     assert_eq!(library.playlists().unwrap().len(), before);
+}
+
+/// A like YouTube refuses for stale cookies (HTTP 401) says the sign-in
+/// expired and brings the sign-in screen, not a bare "HTTP 401" (2026-12-03).
+#[tokio::test]
+async fn a_like_refused_for_an_expired_sign_in_asks_to_sign_in() {
+    let (mut s, _, _) = session(Resolves::Fail).await;
+    s.deps.youtube.set_expired(true);
+    s.tx.send(Background::Rated {
+        track: tracks("l", 1)[0].clone(),
+        rating: Rating::Like,
+        result: Err(crate::catalog::SignInExpired.into()),
+    })
+    .unwrap();
+    let changes = s.next_event().await;
+    assert!(changes.account && !s.view().youtube_signed_in);
+    let status = s.status.as_ref().unwrap();
+    assert!(
+        status.is_error && status.text.contains("expired"),
+        "{}",
+        status.text
+    );
 }

@@ -129,6 +129,17 @@ impl Session {
         }
     }
 
+    /// A change YouTube didn't take: an expired sign-in brings the sign-in
+    /// screen (or a fresh one from the browser), anything else is shown.
+    fn write_failed(&mut self, err: anyhow::Error, changes: &mut Changes) {
+        if err.is::<SignInExpired>() {
+            changes.account = true;
+            self.sign_in_expired();
+        } else {
+            self.set_error(format!("{err:#}"));
+        }
+    }
+
     fn apply_library_event(&mut self, event: Background, changes: &mut Changes) {
         let lib = self.deps.library.clone();
         match event {
@@ -192,7 +203,7 @@ impl Session {
                         self.skip(1);
                     }
                 }
-                Err(err) => self.set_error(format!("{err:#}")),
+                Err(err) => self.write_failed(err, changes),
             },
             Background::Added {
                 playlist,
@@ -212,7 +223,7 @@ impl Session {
                     ));
                     changes.playlist = Some(playlist.id);
                 }
-                Err(err) => self.set_error(format!("{err:#}")),
+                Err(err) => self.write_failed(err, changes),
             },
             Background::Removed {
                 playlist,
@@ -232,7 +243,7 @@ impl Session {
                     ));
                     changes.playlist = Some(playlist.id);
                 }
-                Err(err) => self.set_error(format!("{err:#}")),
+                Err(err) => self.write_failed(err, changes),
             },
             Background::PlaylistCreated {
                 title,
@@ -255,7 +266,7 @@ impl Session {
                         self.add_to_playlist(playlist, track);
                     }
                 }
-                Err(err) => self.set_error(format!("{err:#}")),
+                Err(err) => self.write_failed(err, changes),
             },
             Background::PlaylistRenamed { id, title, result } => match result {
                 Ok(()) => {
@@ -269,7 +280,7 @@ impl Session {
                         "Перейменовано на {title}"
                     ));
                 }
-                Err(err) => self.set_error(format!("{err:#}")),
+                Err(err) => self.write_failed(err, changes),
             },
             Background::PlaylistDeleted { playlist, result } => match result {
                 Ok(()) => {
@@ -279,7 +290,7 @@ impl Session {
                     changes.library = true;
                     self.set_info(trf!(self.lang, "Deleted {}", "Видалено {}", playlist.title));
                 }
-                Err(err) => self.set_error(format!("{err:#}")),
+                Err(err) => self.write_failed(err, changes),
             },
             Background::Followed {
                 item,
@@ -418,7 +429,7 @@ impl Session {
                         tracks.len()
                     ));
                 }
-                Err(err) => self.set_error(format!("{err:#}")),
+                Err(err) => self.write_failed(err, changes),
             },
             Background::Moved {
                 playlist_id,
@@ -431,7 +442,7 @@ impl Session {
                     if let Err(undo) = lib.move_track(&playlist_id, to, from) {
                         tracing::warn!(%undo, "moving the song back");
                     }
-                    self.set_error(format!("{err:#}"));
+                    self.write_failed(err, changes);
                 }
                 changes.playlist = Some(playlist_id);
             }

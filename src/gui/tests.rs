@@ -76,6 +76,7 @@ fn session_view() -> SessionView {
         youtube_signed_in: true,
         video: None,
         cover: crate::session::Cover::Video,
+        upcoming: None,
         youtube_signing_in: false,
         client_id: String::new(),
         memory: String::new(),
@@ -1157,7 +1158,13 @@ fn mini_png() {
         edge,
         edge,
     ));
-    view.borrow().art.borrow_mut().large = Some((id, image, (0, 0, 0), Image::default()));
+    view.borrow().art.borrow_mut().large = Some(LargeArt {
+        id,
+        image,
+        tint: (0, 0, 0),
+        sample: None,
+        backdrop: None,
+    });
     mini::toggle(None);
 
     let mut pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
@@ -1314,4 +1321,126 @@ fn clip_png() {
         .save(&out)
         .unwrap();
     println!("wrote {}", out.display());
+}
+
+/// What one full repaint of the now-playing view costs with the software
+/// renderer at a big window (lyrics, cover, blurred backdrop):
+/// `cargo test --release -- --ignored --exact gui::tests::frame_cost --nocapture`.
+#[test]
+#[ignore = "timing; needs its own process (a different Slint platform)"]
+fn frame_cost() {
+    use slint::platform::software_renderer::{
+        MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+    };
+
+    struct Headless(Rc<MinimalSoftwareWindow>, std::time::Instant);
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+        fn duration_since_start(&self) -> Duration {
+            self.1.elapsed()
+        }
+    }
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Headless(
+        window.clone(),
+        std::time::Instant::now(),
+    )))
+    .unwrap();
+    let (w, h) = (2560u32, 1400u32);
+    window.set_size(slint::PhysicalSize::new(w, h));
+    let library = seeded_library();
+    let library_view = Rc::new(RefCell::new(LibraryView::new(library.clone()).unwrap()));
+    let (tx, _rx) = unbounded_channel();
+    let prefs = Prefs {
+        cookies: String::new(),
+        normalize: true,
+        notifications: false,
+        tray: true,
+        crossfade: 0.0,
+        language: "auto".into(),
+    };
+    let view = new_view(library, library_view, prefs, tx);
+    VIEW.with(|cell| *cell.borrow_mut() = Some(view.clone()));
+    let ui = open_window().unwrap();
+    ui.show().unwrap();
+    ui.set_yt_signed_in(true);
+
+    let mut session = session_view();
+    session.now = Some(track("Tidal Glass"));
+    session.position = Duration::from_millis(14_600);
+    session.state = PlayState::Paused;
+    let mut snap = snapshot(
+        session,
+        Changes {
+            lyrics: true,
+            ..Changes::default()
+        },
+    );
+    let lrc = "[00:06.00] First line of the test song\n[00:10.00] Second line goes here\n\
+        [00:14.00] A longer third line that wraps around the panel nicely\n[00:22.00]\n\
+        [00:28.00] After the break the singing starts again\n[00:34.00] And the last line";
+    snap.lyrics = Some(Arc::new(Lyrics {
+        lines: crate::lyrics::parse_lrc_for_tests(lrc),
+        source: "LRCLIB".into(),
+    }));
+    view.borrow_mut().absorb(snap, Some(&ui));
+    let jpeg = {
+        let img = image::RgbImage::from_fn(1280, 720, |x, y| {
+            let (fx, fy) = (x as f32 / 1280.0 - 0.5, y as f32 / 720.0 - 0.5);
+            let glow = (1.0 - (fx * fx + fy * fy).sqrt() * 2.5).clamp(0.0, 1.0);
+            image::Rgb([
+                (30.0 + 220.0 * glow) as u8,
+                (20.0 + 90.0 * glow * glow) as u8,
+                (90.0 - 60.0 * glow) as u8,
+            ])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        out.into_inner()
+    };
+    let art = super::art::decode_square(&jpeg, 1100, true, true).unwrap();
+    let mut large = LargeArt::new("x".into(), art);
+    ui.set_now_art(large.image.clone());
+    ui.set_now_backdrop(large.backdrop((w, h)));
+    ui.set_now_has_art(true);
+    ui.set_expanded(true);
+    ui.set_now_tab(1);
+
+    let mut pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+    for _ in 0..30 {
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(20));
+        window.request_redraw();
+        window.draw_if_needed(|r| {
+            r.render(&mut pixels, w as usize);
+        });
+    }
+    let mut times = Vec::new();
+    for _ in 0..30 {
+        window.request_redraw();
+        let t = std::time::Instant::now();
+        window.draw_if_needed(|r| {
+            r.render(&mut pixels, w as usize);
+        });
+        times.push(t.elapsed());
+    }
+    let raw: Vec<u8> = pixels
+        .iter()
+        .flat_map(|p| [p.red, p.green, p.blue])
+        .collect();
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/now-playing.png");
+    image::RgbImage::from_raw(w, h, raw)
+        .unwrap()
+        .save(&out)
+        .unwrap();
+    times.sort();
+    println!(
+        "{w}x{h} full repaint: median {:?}, max {:?}",
+        times[times.len() / 2],
+        times[times.len() - 1]
+    );
 }

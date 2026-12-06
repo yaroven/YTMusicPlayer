@@ -179,6 +179,11 @@ impl Cache {
         Self { dir: Some(dir) }
     }
 
+    /// Whether lyrics can be kept (not in tests or without a data dir).
+    pub fn is_enabled(&self) -> bool {
+        self.dir.is_some()
+    }
+
     fn file(&self, video_id: &str) -> Option<PathBuf> {
         let dir = self.dir.as_ref()?;
         // Video ids are 11 URL-safe characters; nothing else names a file.

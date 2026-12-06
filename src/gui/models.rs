@@ -65,9 +65,10 @@ impl ArtCache {
             return Some(image.clone());
         }
         if self.requested.insert(key.clone()) {
+            let scale = super::current_ui().map_or(1.0, |ui| ui.window().scale_factor());
             let _ = self
                 .tx
-                .send(Cmd::FetchArt(key.clone(), size, size.pixels(), None));
+                .send(Cmd::FetchArt(key.clone(), size, size.pixels(scale), None));
         }
         None
     }

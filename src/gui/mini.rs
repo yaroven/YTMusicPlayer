@@ -205,10 +205,10 @@ impl View {
             return;
         };
         let mut art = self.art.borrow_mut();
-        if let Some((large_id, image, ..)) = &art.large
-            && *large_id == id
+        if let Some(large) = &art.large
+            && large.id == id
         {
-            mini.set_art(image.clone());
+            mini.set_art(large.image.clone());
             mini.set_has_art(true);
             return;
         }

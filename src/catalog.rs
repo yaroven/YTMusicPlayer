@@ -244,6 +244,14 @@ impl Catalog {
             .await
             .with_context(|| format!("YouTube Music {endpoint}"))?;
         let status = response.status();
+        // Writes (like, playlist edits) with stale cookies get 401, not the
+        // stranger's answer reads get (2026-12-03, user's log).
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(session) = sent_as
+        {
+            session.set_expired(true);
+            return Err(SignInExpired.into());
+        }
         if !status.is_success() {
             bail!("YouTube Music {endpoint}: HTTP {status}");
         }

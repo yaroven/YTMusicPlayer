@@ -12,6 +12,7 @@
 
 mod art;
 mod clip_view;
+mod clock;
 #[cfg(target_os = "macos")]
 mod macos;
 mod mini;
@@ -229,8 +230,45 @@ impl Snapshot {
     }
 }
 
-/// Video id, cover, average colour, blurred backdrop.
-type LargeArt = (Arc<str>, Image, (u8, u8, u8), Image);
+/// The playing song's big cover (one lives at a time).
+struct LargeArt {
+    id: Arc<str>,
+    image: Image,
+    /// Average colour.
+    tint: (u8, u8, u8),
+    /// The blurred 32 px copy the backdrop is made from.
+    sample: Option<image::RgbImage>,
+    /// The backdrop composed for the view's size, and that size.
+    backdrop: Option<(Image, (u32, u32))>,
+}
+
+impl LargeArt {
+    fn new(id: Arc<str>, art: art::Art) -> Self {
+        Self {
+            id,
+            image: art.pixels.image(),
+            tint: art.tint,
+            sample: art.backdrop,
+            backdrop: None,
+        }
+    }
+
+    /// The backdrop for a view of `size` physical pixels (composed again
+    /// only when the size changed).
+    fn backdrop(&mut self, size: (u32, u32)) -> Image {
+        if let Some((image, made_for)) = &self.backdrop
+            && *made_for == size
+        {
+            return image.clone();
+        }
+        let Some(sample) = &self.sample else {
+            return Image::default();
+        };
+        let image = Image::from_rgb8(art::compose_backdrop(sample, self.tint, size.0, size.1));
+        self.backdrop = Some((image.clone(), size));
+        image
+    }
+}
 
 /// Bounded LRU-ish map of decoded images.
 struct Images {
@@ -289,9 +327,10 @@ impl ArtCache {
             return Some(image.clone());
         }
         if self.requested.insert(key.clone()) {
+            let scale = current_ui().map_or(1.0, |ui| ui.window().scale_factor());
             let _ = self
                 .tx
-                .send(Cmd::FetchArt(key.clone(), size, size.pixels(), None));
+                .send(Cmd::FetchArt(key.clone(), size, size.pixels(scale), None));
         }
         None
     }
@@ -600,8 +639,10 @@ struct LyricsView {
     progress: Option<(usize, usize)>,
     /// Asked for and not answered yet.
     loading: bool,
-    /// Position at the last snapshot, and when it came (`None`: paused).
-    clock: (Duration, Option<std::time::Instant>),
+    /// The song's position, run on between snapshots.
+    clock: clock::SongClock,
+    /// Playing (not paused) at the last snapshot.
+    playing: bool,
     ticker: slint::Timer,
 }
 
@@ -616,7 +657,8 @@ impl LyricsView {
             offset: 0,
             progress: None,
             loading: false,
-            clock: (Duration::ZERO, None),
+            clock: clock::SongClock::new(Duration::ZERO, false),
+            playing: false,
             ticker: slint::Timer::default(),
         }
     }
@@ -651,13 +693,13 @@ impl LyricsView {
 
     /// The player's position at a snapshot; the timer runs on from it.
     fn follow(&mut self, position: Duration, playing: bool) {
-        self.clock = (position, playing.then(std::time::Instant::now));
+        self.playing = playing;
+        self.clock.follow(position, playing);
         self.tick();
     }
 
     fn position(&self) -> Duration {
-        let (at, since) = self.clock;
-        since.map_or(at, |t| at + t.elapsed())
+        self.clock.now()
     }
 
     /// Lights the words sung by now; true when something changed.
@@ -723,7 +765,7 @@ impl LyricsView {
     /// Runs the word timer while synced lyrics play in an open window.
     fn schedule(&self, view: std::rc::Weak<RefCell<View>>) {
         let synced = self.lyrics.as_ref().is_some_and(|l| l.synced());
-        let wanted = synced && self.clock.1.is_some() && current_ui().is_some();
+        let wanted = synced && self.playing && current_ui().is_some();
         if wanted == self.ticker.running() {
             return;
         }
@@ -851,6 +893,13 @@ struct View {
     now: Option<Track>,
     /// The playing song's album art, as far as the core knows.
     cover: Cover,
+    /// The big cover's edge on screen in physical pixels (0: not shown yet).
+    cover_px: u32,
+    /// The now-playing view's size in physical pixels ((0, 0): not shown yet).
+    now_px: (u32, u32),
+    /// Waits for a resize to settle before the cover is fetched again at
+    /// the new size.
+    cover_timer: slint::Timer,
 }
 
 impl View {
@@ -1002,11 +1051,13 @@ impl View {
         ui.set_now_thumb(thumb.unwrap_or_default());
 
         let mut art = self.art.borrow_mut();
-        match &art.large {
-            Some((large_id, image, tint, backdrop)) if *large_id == id => {
-                ui.set_now_art(image.clone());
-                ui.set_now_backdrop(backdrop.clone());
+        let size = self.now_size(ui);
+        match &mut art.large {
+            Some(large) if large.id == id => {
+                ui.set_now_art(large.image.clone());
+                ui.set_now_backdrop(large.backdrop(size));
                 ui.set_now_has_art(true);
+                let tint = large.tint;
                 ui.set_now_tint(Color::from_rgb_u8(tint.0, tint.1, tint.2));
             }
             _ => {
@@ -1014,19 +1065,86 @@ impl View {
                 ui.set_now_tint(Color::from_rgb_u8(0x30, 0x30, 0x30));
                 // Drop the old cover right away: only one large image lives.
                 art.large = None;
-                // The album art (sharp at any size) beats the clip's frame,
-                // so the cover waits for the catalog's answer; as big as
-                // this window's pixels need.
-                let cover = match &self.cover {
-                    Cover::Pending => return,
-                    Cover::Video => None,
-                    Cover::Album(url) => Some(url.clone()),
-                };
-                let size = ui.window().size();
-                let edge = art::large_edge(size.width, size.height);
-                let _ = art.tx.send(Cmd::FetchArt(id, ArtSize::Large, edge, cover));
+                drop(art);
+                self.request_large(ui, id);
             }
         }
+    }
+
+    /// Fetches the playing song's big cover at the size it is shown. The
+    /// album art (sharp at any size) beats the clip's frame, so the cover
+    /// waits for the catalog's answer.
+    fn request_large(&self, ui: &MainWindow, id: Arc<str>) {
+        let cover = match &self.cover {
+            Cover::Pending => return,
+            Cover::Video => None,
+            Cover::Album(url) => Some(url.clone()),
+        };
+        let edge = if self.cover_px > 0 {
+            self.cover_px.clamp(art::LARGE_FLOOR, art::LARGE_MAX)
+        } else {
+            // Not on screen yet: a guess from the window, corrected once
+            // the cover reports its size.
+            let size = ui.window().size();
+            art::large_edge(size.width, size.height)
+        };
+        let _ = self
+            .art
+            .borrow()
+            .tx
+            .send(Cmd::FetchArt(id, ArtSize::Large, edge, cover));
+    }
+
+    /// The now-playing view's size in physical pixels (the window's until
+    /// it reports its own).
+    fn now_size(&self, ui: &MainWindow) -> (u32, u32) {
+        if self.now_px.0 > 0 && self.now_px.1 > 0 {
+            return self.now_px;
+        }
+        let size = ui.window().size();
+        (size.width, size.height)
+    }
+
+    /// The now-playing view changed size: its backdrop is made again.
+    fn now_resized(&mut self, size: (u32, u32), ui: &MainWindow) {
+        if size == self.now_px || size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        self.now_px = size;
+        let id = self.now.as_ref().map(|t| t.video_id.clone());
+        let mut art = self.art.borrow_mut();
+        if let Some(large) = art.large.as_mut().filter(|l| Some(&l.id) == id.as_ref()) {
+            ui.set_now_backdrop(large.backdrop(size));
+        }
+    }
+
+    /// The big cover is now `px` physical pixels wide: once the size
+    /// settles, a cover decoded at another size is fetched again.
+    fn cover_resized(&mut self, px: u32, view: std::rc::Weak<RefCell<View>>) {
+        if px == 0 || px == self.cover_px {
+            return;
+        }
+        self.cover_px = px;
+        self.cover_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(250),
+            move || {
+                let (Some(view), Some(ui)) = (view.upgrade(), current_ui()) else {
+                    return;
+                };
+                let v = view.borrow();
+                let wanted = v.cover_px.clamp(art::LARGE_FLOOR, art::LARGE_MAX);
+                let shown = v.art.borrow().large.as_ref().and_then(|large| {
+                    let current = v.now.as_ref().is_some_and(|t| t.video_id == large.id);
+                    current.then(|| (large.id.clone(), large.image.size().width))
+                });
+                if let Some((id, width)) = shown
+                    && width != wanted
+                {
+                    v.request_large(&ui, id);
+                }
+            },
+        );
     }
 
     /// Art for `key` arrived on the UI thread.
@@ -1041,8 +1159,7 @@ impl View {
         let Some(ui) = ui else {
             // No window: the tray's mini player may want the cover.
             if let (ArtSize::Large, true, Some(mini)) = (size, is_now, mini::current()) {
-                let image = art.pixels.image();
-                self.art.borrow_mut().large = Some((key, image, art.tint, Image::default()));
+                self.art.borrow_mut().large = Some(LargeArt::new(key, art));
                 self.show_mini_art(&mini);
             } else {
                 // The window closed meanwhile: nothing shows it.
@@ -1050,6 +1167,17 @@ impl View {
             }
             return;
         };
+        if size == ArtSize::Large {
+            if !is_now {
+                return; // track changed meanwhile
+            }
+            self.art.borrow_mut().large = Some(LargeArt::new(key.clone(), art));
+            self.show_now_art(ui);
+            if let Some(mini) = mini::current() {
+                self.show_mini_art(&mini);
+            }
+            return;
+        }
         let image = art.pixels.image();
         match size {
             ArtSize::Thumb => {
@@ -1072,11 +1200,7 @@ impl View {
                 }
                 return;
             }
-            ArtSize::Large if is_now => {
-                let backdrop = art.backdrop.map(Image::from_rgb8).unwrap_or_default();
-                self.art.borrow_mut().large = Some((key.clone(), image, art.tint, backdrop));
-            }
-            ArtSize::Large => return, // track changed meanwhile
+            ArtSize::Large => unreachable!("handled above"),
         }
         if is_now {
             self.show_now_art(ui);
@@ -1752,6 +1876,9 @@ fn new_view(
         art,
         now: None,
         cover: Cover::Pending,
+        cover_px: 0,
+        now_px: (0, 0),
+        cover_timer: slint::Timer::default(),
     }))
 }
 
@@ -2326,6 +2453,31 @@ fn wire_callbacks(
         #[cfg(not(any(target_os = "macos", windows)))]
         send(Cmd::WatchVideo, tx);
     });
+    on!(on_cover_side, [tx, view, ui], |side| {
+        let px = (side * ui.window().scale_factor()).round().max(0.0) as u32;
+        // Reported while Slint builds the view, maybe inside a borrow.
+        let view = Rc::downgrade(view);
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(rc) = view.upgrade()
+                && let Ok(mut v) = rc.try_borrow_mut()
+            {
+                v.cover_resized(px, view);
+            }
+        });
+    });
+    on!(on_now_size, [tx, view, ui], |w, h| {
+        let scale = ui.window().scale_factor();
+        let px = |v: f32| (v * scale).round().max(0.0) as u32;
+        let size = (px(w), px(h));
+        let (view, weak) = (Rc::downgrade(view), ui.as_weak());
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let (Some(rc), Some(ui)) = (view.upgrade(), weak.upgrade())
+                && let Ok(mut v) = rc.try_borrow_mut()
+            {
+                v.now_resized(size, &ui);
+            }
+        });
+    });
     on!(on_video_rect, [tx, view, ui], |x, y, w, h| {
         let mut v = view.borrow_mut();
         v.video_rect = (x, y, w, h);
@@ -2621,6 +2773,10 @@ async fn core_loop(
 ) -> Result<()> {
     let http = deps.http.clone();
     let fetches = Arc::new(Semaphore::new(ART_FETCHES));
+    // The next song's big cover, downloaded while this one plays, at the
+    // size the last big cover was asked for.
+    let ahead = art::Ahead::default();
+    let (mut large_edge, mut ahead_for) = (art::LARGE_MIN, None::<Arc<str>>);
     let mut session = Session::new(deps)?;
     session.startup(library_empty);
     let mut queue_revision = None;
@@ -2643,7 +2799,10 @@ async fn core_loop(
                     }
                     Some(Cmd::FetchArt(id, size, edge, cover)) => {
                         dirty = false;
-                        fetch_art(&http, &fetches, id, size, edge, cover);
+                        if size == ArtSize::Large {
+                            large_edge = edge;
+                        }
+                        fetch_art(&http, &fetches, &ahead, id, size, edge, cover);
                     }
                     Some(cmd) => apply(&mut session, cmd),
                 }
@@ -2658,6 +2817,22 @@ async fn core_loop(
         let queue = queue_update(&session, &mut queue_revision);
         if dirty || queue.is_some() {
             let mut snap = Snapshot::of(&session, changes, queue);
+            if let Some((id, cover)) = &snap.view.upcoming
+                && *cover != Cover::Pending
+                && ahead_for.as_ref() != Some(id)
+            {
+                ahead_for = Some(id.clone());
+                let cover = match cover {
+                    Cover::Album(url) => Some(url.clone()),
+                    _ => None,
+                };
+                let (http, permits, ahead, id) =
+                    (http.clone(), fetches.clone(), ahead.clone(), id.clone());
+                tokio::spawn(async move {
+                    let _permit = permits.acquire_owned().await;
+                    art::fetch_ahead(&http, &id, large_edge, cover.as_deref(), &ahead).await;
+                });
+            }
             if let Some(done) = session.update_done.take() {
                 let page = session.update.as_ref().map(|u| u.page.clone());
                 snap.update_done = Some((done, page.unwrap_or_default()));
@@ -2689,15 +2864,16 @@ fn queue_update(session: &Session, revision: &mut Option<u64>) -> Option<Arc<[Tr
 fn fetch_art(
     http: &reqwest::Client,
     permits: &Arc<Semaphore>,
+    ahead: &art::Ahead,
     id: Arc<str>,
     size: ArtSize,
     edge: u32,
     cover: Option<Arc<str>>,
 ) {
-    let (http, permits) = (http.clone(), permits.clone());
+    let (http, permits, ahead) = (http.clone(), permits.clone(), ahead.clone());
     tokio::spawn(async move {
         let _permit = permits.acquire_owned().await;
-        match art::fetch(&http, &id, size, edge, cover.as_deref()).await {
+        match art::fetch(&http, &id, size, edge, cover.as_deref(), &ahead).await {
             Ok(art) => {
                 let _ = slint::invoke_from_event_loop(move || {
                     let ui = current_ui();

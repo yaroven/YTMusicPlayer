@@ -4,16 +4,12 @@
 //! Pause, seek and the next song come from the snapshots, like the lyrics'
 //! clock.
 
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use anyhow::Result;
 use slint::{ComponentHandle, Image};
 
-use super::MainWindow;
+use super::{MainWindow, clock::SongClock};
 use crate::{clip::ClipPlayer, session::Clip};
 
 /// How often the timer looks for the next picture (it redraws only when one
@@ -23,20 +19,14 @@ const TICK: Duration = Duration::from_millis(15);
 const JUMP: Duration = Duration::from_millis(1500);
 
 struct Clock {
-    /// Song position at the last snapshot, and when it came (`None`: paused).
-    at: Duration,
-    since: Option<Instant>,
+    song: SongClock,
     /// How far the clip runs ahead of the song (its intro).
     offset: Duration,
 }
 
 impl Clock {
-    fn song(&self) -> Duration {
-        self.since.map_or(self.at, |t| self.at + t.elapsed())
-    }
-
     fn clip(&self) -> Duration {
-        self.song() + self.offset
+        self.song.now() + self.offset
     }
 }
 
@@ -60,8 +50,7 @@ impl ClipView {
         failed: impl Fn(&MainWindow) + 'static,
     ) -> Result<Self> {
         let clock = Rc::new(RefCell::new(Clock {
-            at: position,
-            since: playing.then(Instant::now),
+            song: SongClock::new(position, playing),
             offset: Duration::from_secs_f64(offset.max(0.0)),
         }));
         let size = physical(rect, ui.window().scale_factor());
@@ -94,10 +83,7 @@ impl ClipView {
     /// The song's position at a snapshot; a jump is a seek.
     pub fn follow(&self, position: Duration, playing: bool) {
         let mut clock = self.clock.borrow_mut();
-        let jumped = clock.song().abs_diff(position) > JUMP;
-        clock.at = position;
-        clock.since = playing.then(Instant::now);
-        if jumped {
+        if clock.song.follow(position, playing) > JUMP {
             self.player.seek(clock.clip());
         }
     }

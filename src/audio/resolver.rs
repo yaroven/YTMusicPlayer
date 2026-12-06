@@ -198,17 +198,6 @@ impl StreamResolver {
         self.inner.ytdlp.search(query, max).await
     }
 
-    /// Warms the cache for the next queued track; errors are only logged.
-    pub(super) fn prefetch(&self, video_id: &str) {
-        let this = self.clone();
-        let id = video_id.to_owned();
-        tokio::spawn(async move {
-            if let Err(err) = this.resolve(&id).await {
-                tracing::debug!(video_id = %id, %err, "prefetch failed");
-            }
-        });
-    }
-
     /// The player calls this when a resolved URL returns 403/410: drops the
     /// cached URL and distrusts its source — an InnerTube URL sends the song
     /// to yt-dlp, a yt-dlp one switches to JS resolution (under
